@@ -11,7 +11,7 @@ class InteractionDetector(QObject):
 
     def __init__(self):
         super().__init__()
-        self.interaction_threshold = 50  # pixels
+        self.interaction_threshold = Config.TRACKING_RANGE  # pixels
         self.interaction_history = []
 
     def detect_interactions(self, cells):

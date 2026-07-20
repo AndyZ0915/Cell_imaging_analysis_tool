@@ -19,7 +19,9 @@ class DataExporter(QObject):
                 self.export_failed.emit("Data must be a pandas DataFrame")
                 return False
 
-            os.makedirs(os.path.dirname(file_path), exist_ok=True)
+            file_dir = os.path.dirname(file_path)
+            if file_dir:
+                os.makedirs(file_dir, exist_ok=True)
 
             if file_type == 'excel':
                 data.to_excel(file_path, index=False)

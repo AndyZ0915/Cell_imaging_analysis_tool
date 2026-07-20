@@ -52,6 +52,7 @@ class MainWindow(QMainWindow):
         self.video_info = {}
         self.current_track_id = None
         self.batch_processing = False
+        self.batch_frames_pending = 0
 
         # Initialize UI
         self._setup_ui()
@@ -355,6 +356,12 @@ class MainWindow(QMainWindow):
         self.show_tracks_cb.stateChanged.connect(self.toggle_tracks)
         self.contrast_cb.stateChanged.connect(self.toggle_contrast)
 
+        # Detection/interaction parameter spinbox connections
+        self.diameter_spin.valueChanged.connect(self.update_diameter)
+        self.flow_thresh_spin.valueChanged.connect(self.update_flow_threshold)
+        self.cellprob_thresh_spin.valueChanged.connect(self.update_cellprob_threshold)
+        self.interaction_spin.valueChanged.connect(self.update_interaction_threshold)
+
         # Video handler signals
         self.video_handler.frame_updated.connect(self.update_frame_display)
         self.video_handler.loading_progress.connect(self.update_loading_progress)
@@ -546,6 +553,22 @@ class MainWindow(QMainWindow):
         """Toggle contrast enhancement"""
         Config.USE_CONTRAST_ENHANCEMENT = self.contrast_cb.isChecked()
 
+    def update_diameter(self, value):
+        """Update the Cellpose diameter parameter from the UI"""
+        Config.CELLPOSE_DIAMETER = value
+
+    def update_flow_threshold(self, value):
+        """Update the Cellpose flow threshold parameter from the UI"""
+        Config.CELLPOSE_FLOW_THRESHOLD = value
+
+    def update_cellprob_threshold(self, value):
+        """Update the Cellpose cellprob threshold parameter from the UI"""
+        Config.CELLPOSE_CELLPROB_THRESHOLD = value
+
+    def update_interaction_threshold(self, value):
+        """Update the interaction detection distance threshold from the UI"""
+        self.interaction_detector.update_threshold(value)
+
     def load_file(self):
         """Load an image or video file"""
         file_path, _ = QFileDialog.getOpenFileName(
@@ -590,19 +613,23 @@ class MainWindow(QMainWindow):
             return
 
         self.batch_processing = True
+        self.batch_frames_pending = 0
         self.progress_bar.setVisible(True)
 
-        # Process all frames sequentially
+        # Dispatch detection for all frames. detect_cells() runs each frame's
+        # detection asynchronously on a background thread pool, so we track
+        # how many are outstanding and only report completion once they've
+        # all actually finished (see detection_finished below).
         for frame_idx in range(self.video_handler.total_frames):
             frame = self.video_handler.get_frame(frame_idx)
             if frame is None:
                 continue
 
             self.cell_detector.detect_cells(frame, frame_idx)
-            # Note: In a real implementation, you'd want to handle this asynchronously
+            self.batch_frames_pending += 1
 
-        self.batch_processing = False
-        self.status_bar.showMessage("Finished processing all frames", 5000)
+        if self.batch_frames_pending == 0:
+            self.batch_processing = False
 
     def detection_finished(self, result):
         """Handle cell detection completion"""
@@ -623,6 +650,12 @@ class MainWindow(QMainWindow):
                 self.status_bar.showMessage(f"Found {len(interactions)} interactions", 5000)
         else:
             QMessageBox.critical(self, "Detection Error", data)
+
+        if self.batch_processing:
+            self.batch_frames_pending -= 1
+            if self.batch_frames_pending <= 0:
+                self.batch_processing = False
+                self.status_bar.showMessage("Finished processing all frames", 5000)
 
     def track_cells(self):
         """Run cell tracking"""

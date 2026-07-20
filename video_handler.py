@@ -118,9 +118,10 @@ class VideoHandler(QObject):
             return False
 
     def _check_memory_usage(self):
-        # Simple memory check
-        import sys
-        current_mem = sys.getsizeof(self.frames) / (1024 * 1024)  # MB
+        # Simple memory check based on actual frame pixel data.
+        # sys.getsizeof(self.frames) only reports the list's pointer array,
+        # not the numpy arrays it holds, so it never reflected real usage.
+        current_mem = sum(frame.nbytes for frame in self.frames) / (1024 * 1024)  # MB
         return current_mem > (Config.MAX_MEMORY_USAGE_MB * 0.8)
 
     def _read_frame(self, frame_idx):

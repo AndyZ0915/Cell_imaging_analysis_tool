@@ -53,7 +53,11 @@ class CellDetector(QObject):
         except Exception as e:
             logger.warning(f"Error initializing cyto model: {e}")
             try:
-                self.model = models.Cellpose(gpu=self.use_gpu, model_type='cyto2')
+                # Use CellposeModel here too (not the legacy Cellpose class) so
+                # eval() keeps returning the (masks, flows, styles) 3-tuple
+                # expected by _detect_cells_impl. The legacy Cellpose class was
+                # removed in Cellpose 4 and its eval() returns a 4-tuple anyway.
+                self.model = models.CellposeModel(gpu=self.use_gpu, model_type='cyto2')
                 logger.info("Cellpose model initialized with cyto2")
             except Exception as e:
                 logger.error(f"Fallback failed: {e}")
