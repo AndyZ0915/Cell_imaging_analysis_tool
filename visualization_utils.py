@@ -1,139 +1,130 @@
+"""OpenCV overlays used by the desktop interface.
+
+The viewer deliberately separates detections, tracks, and interaction lines so
+users can inspect one source of information at a time. Track colors are derived
+from persistent Track IDs, which makes a selected cell visually stable while
+moving through the recording.
+"""
 import cv2
 import numpy as np
 from config import Config
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.figure import Figure
 
 
-def draw_detections(frame, cells):
-    """Draw cell detections on a frame"""
-    if len(frame.shape) == 2:
-        display_frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-    else:
-        display_frame = frame.copy()
-
-    for cell in cells:
-        # Draw contour
-        cv2.drawContours(display_frame, [cell["contour"]], -1, Config.DETECTION_COLOR, 1)
-
-        # Draw bounding box
-        x, y, w, h = cell["bbox"]
-        cv2.rectangle(display_frame, (x, y), (x + w, y + h), Config.BBOX_COLOR, 1)
-
-        # Draw centroid
-        cx, cy = cell["centroid"]
-        cv2.circle(display_frame, (cx, cy), 3, Config.DETECTION_COLOR, -1)
-
-        # Draw ID
-        cv2.putText(display_frame, f"ID:{cell['id']}", (cx + 10, cy),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, Config.ID_COLOR, 1, cv2.LINE_AA)
-
-    return display_frame
+def _track_color(track_id, selected=False):
+    """Return a deterministic BGR color for a track without changing its identity."""
+    if not selected:
+        return Config.TRACKING_COLOR
+    # Hash the persistent ID into HSV so selected tracks remain visually distinct
+    # across frames without maintaining a second color state in the tracker.
+    hue = (int(track_id) * 37) % 180
+    hsv = np.uint8([[[hue, 220, 255]]])
+    return tuple(int(v) for v in cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0, 0])
 
 
-def draw_tracks(frame, trajectories, current_frame_idx):
-    """Draw cell tracks on a frame"""
-    if len(frame.shape) == 2:
-        display_frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-    else:
-        display_frame = frame.copy()
+def _translate_contour(contour, old_centroid, new_centroid):
+    """Move a previous segmentation outline with the tracked cell.
 
-    # Draw active tracks
-    for track_id, track in trajectories.items():
-        # Find current position
-        current_pos = None
-        for point in reversed(track):
-            if point["frame"] == current_frame_idx:
-                current_pos = (int(point["x"]), int(point["y"]))
+    Optical flow gives us a new cell position between Cellpose anchor frames,
+    but it does not give us a fresh mask. Translating the last trusted outline
+    is a useful visual guide while clearly marking the result as tracked rather
+    than pretending that a new segmentation was performed.
+    """
+    if contour is None:
+        return None
+    shifted = np.asarray(contour, dtype=np.float32).copy()
+    dx = float(new_centroid[0]) - float(old_centroid[0])
+    dy = float(new_centroid[1]) - float(old_centroid[1])
+    shifted[:, 0, 0] += dx
+    shifted[:, 0, 1] += dy
+    return np.round(shifted).astype(np.int32)
+
+
+def _current_track_entries(tracks, frame_idx):
+    """Return the latest known cell state for each track at the current frame."""
+    current = {}
+    for track_id, entries in (tracks or {}).items():
+        for entry in reversed(entries):
+            if int(entry["frame"]) <= int(frame_idx):
+                current[int(track_id)] = entry["data"]
                 break
-
-        if current_pos:
-            # Draw ID at current position
-            cv2.putText(display_frame, f"ID:{track_id}",
-                        (current_pos[0] + 10, current_pos[1]),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, Config.ID_COLOR, 1, cv2.LINE_AA)
-
-            # Draw track history
-            points = []
-            for point in track:
-                if point["frame"] <= current_frame_idx:
-                    points.append((int(point["x"]), int(point["y"])))
-
-            if len(points) > 1:
-                for i in range(1, len(points)):
-                    cv2.line(display_frame, points[i - 1], points[i], Config.TRACKING_COLOR, 1)
-
-    return display_frame
+    return current
 
 
-def create_intensity_plot(cell_data):
-    """Create a matplotlib plot of intensity over time for a cell"""
-    fig = Figure(figsize=(5, 3), dpi=100)
-    canvas = FigureCanvasAgg(fig)
-    ax = fig.add_subplot(111)
+def draw_frame(frame, detections=None, tracks=None, interactions=None,
+               detection_style="Cells", track_mode="All tracks", selected_tracks=None,
+               show_ids=True, show_interactions=False, frame_idx=None):
+    """Render the current cell state, trajectories, and optional interactions.
 
-    frames = [d["frame"] for d in cell_data]
-    intensities = [d["data"]["intensity_mean"] for d in cell_data]
+    The current cell state is drawn from persistent tracks when available, so
+    every frame can show where each cell is. Cellpose frames use the real mask;
+    optical-flow frames use a translated copy of the last trusted mask. The
+    trajectory is a separate visual layer, which avoids making two colored lines
+    look like two different cells.
+    """
+    out = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR) if frame.ndim == 2 else frame.copy()
+    selected_tracks = {int(t) for t in (selected_tracks or set())}
+    current_tracks = _current_track_entries(tracks, frame_idx) if frame_idx is not None else {}
 
-    ax.plot(frames, intensities, 'b-')
-    ax.set_xlabel('Frame')
-    ax.set_ylabel('Intensity')
-    ax.set_title('Intensity Over Time')
-    ax.grid(True)
-
-    canvas.draw()
-    buf = canvas.buffer_rgba()
-    plot_image = np.asarray(buf)
-    plot_image = cv2.cvtColor(plot_image, cv2.COLOR_RGBA2BGR)
-
-    return plot_image
-
-
-def draw_frame_with_detections_and_tracks(frame, frame_idx, detector, track_manager, show_detections=True,
-                                          show_tracks=True):
-    """Draw both detections and tracks on a frame"""
-    if len(frame.shape) == 2:
-        display_frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+    # Prefer the persistent tracking state because it exists on every processed
+    # frame. If tracking is unavailable, fall back to the direct detections.
+    geometry_cells = []
+    if current_tracks:
+        for track_id, cell in current_tracks.items():
+            item = dict(cell)
+            item["track_id"] = track_id
+            geometry_cells.append(item)
     else:
-        display_frame = frame.copy()
+        geometry_cells = list(detections or [])
 
-    if show_detections:
-        cells = detector.get_detections_for_frame(frame_idx)
-        for cell in cells:
-            # Draw contour
-            cv2.drawContours(display_frame, [cell["contour"]], -1, Config.DETECTION_COLOR, 1)
+    visible_geometry = geometry_cells
+    if track_mode == "Selected tracks":
+        visible_geometry = [c for c in geometry_cells if int(c.get("track_id", -1)) in selected_tracks]
 
-            # Draw bounding box
-            x, y, w, h = cell["bbox"]
-            cv2.rectangle(display_frame, (x, y), (x + w, y + h), Config.BBOX_COLOR, 1)
+    if detection_style in {"Cells", "Cells + Boxes"}:
+        for cell in visible_geometry:
+            contour = cell.get("contour")
+            if contour is None and cell.get("translated_contour") is not None:
+                contour = cell["translated_contour"]
+            if contour is not None:
+                source = cell.get("source", "detected")
+                outline = Config.DETECTION_COLOR if source != "optical_flow" else Config.TRACKED_CELL_COLOR
+                cv2.drawContours(out, [contour], -1, outline, 1)
+            cx, cy = map(int, cell["centroid"])
+            color = Config.DETECTION_COLOR if cell.get("source") != "optical_flow" else Config.TRACKED_CELL_COLOR
+            cv2.circle(out, (cx, cy), 2, color, -1)
+            if show_ids and cell.get("track_id") is not None:
+                cv2.putText(out, f'T:{int(cell["track_id"])}', (cx + 5, cy + 12),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
 
-            # Draw centroid
-            cx, cy = cell["centroid"]
-            cv2.circle(display_frame, (cx, cy), 3, Config.DETECTION_COLOR, -1)
+    if detection_style in {"Boxes", "Cells + Boxes"}:
+        for cell in visible_geometry:
+            bbox = cell.get("bbox")
+            if bbox:
+                x, y, w, h = bbox
+                color = Config.DETECTION_COLOR if cell.get("source") != "optical_flow" else Config.TRACKED_CELL_COLOR
+                cv2.rectangle(out, (x, y), (x + w, y + h), color, 1)
 
-            # Draw ID
-            cv2.putText(display_frame, f"ID:{cell['id']}", (cx + 10, cy),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, Config.ID_COLOR, 1, cv2.LINE_AA)
+    if track_mode != "Off":
+        for track_id, track in (tracks or {}).items():
+            tid = int(track_id)
+            is_selected = tid in selected_tracks
+            if track_mode == "Selected tracks" and not is_selected:
+                continue
+            color = _track_color(tid, selected=is_selected)
+            thickness = 2 if is_selected else 1
+            points = [
+                (int(entry["data"]["centroid"][0]), int(entry["data"]["centroid"][1]))
+                for entry in track
+                if frame_idx is None or int(entry["frame"]) <= int(frame_idx)
+            ]
+            if len(points) > 1:
+                cv2.polylines(out, [np.asarray(points[-45:], dtype=np.int32)], False, color, thickness)
 
-    if show_tracks:
-        tracks = track_manager.get_tracks_for_frame(frame_idx)
-        for track_id, cell in tracks:
-            # Draw track ID
-            cx, cy = cell["centroid"]
-            cv2.putText(display_frame, f"Track:{track_id}", (cx + 10, cy + 20),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, Config.TRACKING_COLOR, 1, cv2.LINE_AA)
+    if show_interactions:
+        for item in interactions or []:
+            p1 = tuple(map(int, item["centroid1"]))
+            p2 = tuple(map(int, item["centroid2"]))
+            cv2.line(out, p1, p2, Config.INTERACTION_COLOR, 2)
 
-            # Draw track history
-            track_data = track_manager.get_track_data(track_id)
-            if track_data and len(track_data) > 1:
-                points = []
-                for entry in track_data:
-                    if entry["frame"] <= frame_idx:
-                        points.append((int(entry["data"]["centroid"][0]), int(entry["data"]["centroid"][1])))
+    return out
 
-                if len(points) > 1:
-                    for i in range(1, len(points)):
-                        cv2.line(display_frame, points[i - 1], points[i], Config.TRACKING_COLOR, 1)
-
-    return display_frame

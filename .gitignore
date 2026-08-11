@@ -1,34 +1,11 @@
-# Byte-compiled / cache
 __pycache__/
 *.py[cod]
-*.pyo
-
-# Virtual environments
-venv/
 .venv/
-env/
-
-# Packaging
-build/
-dist/
-*.egg-info/
-
-# IDE / editor
-.vscode/
-.idea/
-*.swp
-
-# OS
+venv/
+.env
 .DS_Store
-Thumbs.db
-
-# Cellpose model cache
-.cellpose/
-models/
-
-# Exported analysis results
+.idea/
+.vscode/
+outputs/
 *.xlsx
 *.csv
-
-# Logs
-*.log

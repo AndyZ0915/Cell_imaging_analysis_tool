@@ -1,164 +1,269 @@
 # Cell Imaging Analysis Tool
 
-A Python desktop application for analyzing live-cell microscopy videos, from cell segmentation and tracking to fluorescence measurements and interaction analysis.
+A desktop microscopy analysis tool that turns cell images and videos into quantitative, trackable data.
 
-I built this tool during my software engineering internship to make it easier for researchers to turn microscopy videos into structured quantitative data.
+The normal workflow is intentionally data-driven. Open a recording, let the application inspect representative frames, review the automatic calibration, and then run the analysis. You do not have to start by guessing a Cellpose diameter, tracking radius, or interaction threshold.
 
-Instead of manually inspecting frames and recording measurements, the application processes the video and produces per-cell measurements that can be exported for further analysis.
+## What the tool does
 
-## What It Does
-
-The application provides a multi-tab interface for:
-
-* Loading microscopy videos
-* Detecting individual cells
-* Tracking cells across frames
-* Measuring fluorescence intensity
-* Detecting cell-cell interactions
-* Exporting analysis results
-
-The workflow looks roughly like this:
+The application connects several stages that are often handled as separate scripts:
 
 ```text
-Microscopy Video
-       |
-       v
-Image Preprocessing
-       |
-       v
-Cell Segmentation
-       |
-       v
-Cell Detection
-       |
-       v
-Cell Tracking
-       |
-       +------> Fluorescence Analysis
-       |
-       +------> Interaction Detection
-       |
-       v
-Structured CSV Output
+Image / Video
+     |
+     v
+Automatic calibration
+     |
+     v
+Cellpose segmentation
+     |
+     v
+Cell measurements
+     |
+     v
+Cell tracking
+     |
+     +-------------------+-------------------+
+     |                   |                   |
+     v                   v                   v
+Relative movement   Nearest neighbor    Spatial proximity
+     |                   |                   |
+     +-------------------+-------------------+
+                         |
+                         v
+                    CSV / Excel
 ```
 
-## Cell Segmentation
+The main idea is that segmentation is only the beginning. Once cells can be found consistently, the interesting measurements come from how those cells move, change, and relate to one another over time.
 
-Cell detection uses the Cellpose deep learning segmentation model rather than relying entirely on traditional thresholding or watershed methods.
+## Automatic calibration
 
-The application primarily uses the Cellpose `cyto` model, with `cyto2` available as a fallback.
+When a recording is opened, the software samples a small number of frames across the recording and estimates:
 
-OpenCV preprocessing is applied before segmentation to improve the consistency of the input images. This includes CLAHE contrast enhancement to reduce problems caused by uneven illumination.
+- Which image channel contains the most useful structure
+- Whether adaptive contrast enhancement is helpful
+- Approximate cell diameter
+- Cellpose flow and cell-probability starting points
+- Expected movement between frames
+- Tracking range and allowed frame gaps
+- A spatial interaction distance based on cell scale
+- Basic image quality and shape information
 
-Optional GPU acceleration is available through CUDA.
+The calibration is deliberately lightweight. It does not run a complete segmentation pass before the real analysis, and it does not store all sampled frames.
 
-## Cell Tracking
+See [Automatic Calibration](docs/AUTO_TUNING.md) for the reasoning behind these choices.
 
-After cells are detected in each frame, the application tracks them over time using centroid-based matching.
+## GPU support
 
-For each detection, the centroid is calculated and compared with detections from the previous frame.
+The Compute panel provides Automatic, GPU, and CPU modes.
 
-A configurable tracking range determines whether a detection is close enough to continue an existing track.
+**Automatic** uses CUDA when the installed PyTorch build can see a compatible GPU. **GPU** requests CUDA explicitly. **CPU** avoids CUDA and runs Cellpose on the processor.
+
+The GPU choice affects Cellpose segmentation. The calibration stage is kept lightweight and can run without GPU acceleration.
+
+## Why the implementation is structured this way
+
+### The whole video is not loaded into RAM
+
+Microscopy recordings can become large very quickly. The viewer reads frames on demand and keeps a small cache. Full analysis reads the recording sequentially so memory use does not grow with video length.
+
+### Cellpose is loaded once
+
+Model initialization is expensive. The worker loads Cellpose once and reuses the model for the analysis rather than rebuilding it for every frame.
+
+### Measurements are kept compact
+
+The full segmentation mask is useful while a frame is being processed, but later stages mainly need compact information such as centroid, area, contour, intensity, and shape. The detector extracts those measurements immediately.
+
+### Analysis happens in one streaming pass
+
+The analysis does not first decode the recording to find Cellpose frames and then open it again for tracking. Each frame is decoded once. Cellpose provides scheduled anchor detections, while optical flow fills the trajectory between anchors. If tracking quality drops, the software forces an early Cellpose correction.
+
+The current frame and recent track paths are also streamed to the viewer while the scan is running, so the application behaves like a live analysis instead of waiting for the whole recording to finish.
+
+See [Live Tracking](docs/LIVE_TRACKING.md) and [Performance](docs/PERFORMANCE.md) for the design details.
+
+### Spatial searches use a KD-tree
+
+Nearest-neighbor and proximity calculations can become expensive when many cells are present. `scipy.spatial.cKDTree` makes these searches much more efficient than checking every possible pair manually.
+
+## Relative-location analysis
+
+This is the main spatial analysis feature.
+
+Every track gets a local origin at its first observed position. If a cell begins at `(x0, y0)` and later appears at `(x, y)`, the analysis calculates:
 
 ```text
-Frame N                    Frame N+1
-
-   Cell A  ----------------> Cell A
-     |                         |
-   centroid                  centroid
-
-   Cell B  ----------------> Cell B
-     |                         |
-   centroid                  centroid
+Relative_X = x - x0
+Relative_Y = y - y0
+Relative_Distance = sqrt(Relative_X^2 + Relative_Y^2)
 ```
 
-If a detection cannot be matched to an existing track, a new track is created.
+This gives each cell its own coordinate frame. A cell that starts in the upper left and another that starts in the lower right can therefore be compared by their movement rather than by their absolute location in the microscope image.
 
-This provides a simple way to follow individual cells throughout the video without requiring a much more complicated tracking framework.
+The same analysis also records step distance, speed, normalized image coordinates, and nearest-neighbor distance.
 
-## Fluorescence Analysis
+## Tracking
 
-For every detected cell, the application calculates intensity statistics from the original image rather than the contrast-enhanced version used during preprocessing.
+Cellpose labels are local to individual frames, so a label such as Cell 12 does not automatically mean the same biological cell in the next frame.
 
-For each cell, the tool records:
+The tracker creates persistent `Track_ID` values. It uses one-to-one assignment with the Hungarian algorithm so multiple tracks do not independently claim the same detection.
 
-* Mean intensity
-* Maximum intensity
-* Minimum intensity
-* Standard deviation
-* Cell location
-* Frame number
-* Track identifier
+The automatic calibration estimates a reasonable tracking range from the observed cell scale and rough frame-to-frame motion. A small frame gap can also be tolerated when a cell briefly disappears from the segmentation result.
 
-Using the original image for these measurements is important because preprocessing can change the underlying intensity values.
+## Spatial interactions
 
-## Interaction Detection
+Interaction analysis currently means spatial proximity. If two detected cells are within the configured distance, the pair is exported as an interaction candidate.
 
-The application can also analyze spatial relationships between tracked cells to identify potential cell-cell interactions.
+That is intentionally not described as proof of biological interaction. Whether two cells are actually interacting depends on the experiment and should be interpreted with the appropriate biological context.
 
-Because the cells are already represented as tracked objects with spatial coordinates, interaction analysis can operate on the tracking output rather than repeatedly processing the raw image.
+## Measurements
 
-## Desktop Application
+The analysis includes:
 
-The interface was built with PyQt5 and organized into separate analysis modules.
+- Cell centroid
+- Area
+- Bounding box
+- Aspect ratio
+- Mean, minimum, maximum, and standard-deviation intensity
+- Persistent track ID
+- Relative X and Y
+- Relative displacement
+- Frame-to-frame step distance
+- Pixels per frame
+- Pixels per second
+- Normalized X and Y
+- Nearest-neighbor distance
+- Spatial proximity candidates
 
-Long-running processing tasks are handled in Qt worker threads so that video analysis does not freeze the application interface.
+## Performance choices
 
-The application uses:
+The application is built to be practical on long recordings. Cellpose is the expensive operation, so the software does not automatically run it on every frame. Instead, calibration chooses anchor frames, Cellpose processes those anchors in small batches, and optical flow fills the frames between them. If flow quality becomes poor, Cellpose is triggered early for a correction.
 
-* `QThreadPool`
-* `QRunnable`
-* `pyqtSignal`
-* Qt signal/slot communication
+The normal pipeline uses a bounded-memory two-pass design. The first pass finds and segments anchor frames. The second pass reads the video sequentially and builds continuous tracks. This is faster and more memory-safe than keeping the whole video or all anchor images in RAM.
 
-This allows computationally expensive detection and tracking tasks to run in the background while the researcher continues interacting with the application.
+- Lazy frame loading for the viewer
+- Sequential video decoding
+- One persistent Cellpose model
+- Small Cellpose batches on GPU
+- Automatic anchor spacing based on motion per video frame
+- Adaptive re-segmentation when optical flow becomes unreliable
+- Background processing so the GUI remains responsive
+- Cancellation support
+- Compact per-cell measurements
+- KD-tree spatial queries
+- No retained contours for optical-flow-only frames
+- Maximum Accuracy mode for frame-by-frame Cellpose segmentation when required
 
-## Why Cellpose?
+See [Performance and Accuracy](docs/PERFORMANCE.md) for the reasoning behind these choices.
 
-Traditional segmentation approaches such as thresholding and watershed can work well for simple images but become more difficult when cells touch, have irregular shapes, or appear under uneven illumination.
+## Documentation
 
-Cellpose provides a more general segmentation approach based on a trained neural network, making it better suited to a tool that needs to work across different microscopy conditions without requiring every experiment to be manually tuned.
+- [User Guide](docs/USER_GUIDE.md)
+- [Automatic Calibration](docs/AUTO_TUNING.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Analysis Reference](docs/ANALYSIS_REFERENCE.md)
+- [Developer Guide](docs/DEVELOPER_GUIDE.md)
+- [Windows Setup](docs/WINDOWS_SETUP.md)
 
-## Tech Stack
+## Installation
 
-* Python
-* PyQt5
-* Cellpose
-* OpenCV
-* scikit-image
-* NumPy
-* CUDA
-* CSV
+Create a virtual environment:
 
-## Architecture
-
-The application separates the major stages of the analysis pipeline so that image processing, segmentation, tracking, analysis, and export can be developed independently.
-
-```text
-PyQt5 Interface
-      |
-      +---- Video Processing
-      |
-      +---- Cell Detection
-      |          |
-      |          v
-      |       Cellpose
-      |
-      +---- Cell Tracking
-      |
-      +---- Intensity Analysis
-      |
-      +---- Interaction Detection
-      |
-      +---- Data Export
+```bash
+python -m venv .venv
 ```
 
-Background processing is handled through Qt's thread pool, with signals used to safely send results and status updates back to the interface.
+Windows:
 
-## What I Learned
+```bash
+.venv\Scripts\activate
+```
 
-This project was a good introduction to the gap between an ML model and an actual application.
+Install dependencies:
 
-Getting Cellpose to segment an image is one problem. Building a tool around that output that can track cells, calculate useful measurements, keep the interface responsive, and produce data that researchers can actually use is a much larger engineering problem.
+```bash
+python -m pip install -r requirements.txt
+```
 
-It also gave me hands-on experience with computer vision, scientific image processing, desktop application development, and running ML workloads in a practical research workflow.
+Run the application:
+
+```bash
+python run.py
+```
+
+Cellpose may download model weights the first time a model is used.
+
+## Output
+
+Excel export contains separate sheets for:
+
+- `detections`
+- `tracking`
+- `relative_location`
+- `interactions`
+
+CSV export uses the relative-location table as the primary per-track spatial output.
+
+## Scientific note
+
+This is an analysis tool, not a replacement for experimental validation. Segmentation quality directly affects tracking quality, and tracking quality directly affects movement and interaction measurements.
+
+Before using results for a serious experiment, inspect representative frames and tracks, confirm the automatic calibration makes sense, and keep the final settings with the experiment record.
+
+## Technology
+
+- Python
+- PyQt5
+- Cellpose
+- PyTorch
+- OpenCV
+- NumPy
+- SciPy
+- pandas
+- scikit-image
+- Matplotlib
+- openpyxl
+
+### Performance and accuracy modes
+
+The default Balanced analysis does not run Cellpose on every frame. Automatic
+calibration estimates a sensible anchor interval from observed cell size and
+motion. Cellpose provides periodic high-confidence detections, while optical
+flow tracks the cells between those anchors.
+
+Use Fast for long recordings, Balanced for normal work, and Maximum Accuracy
+when direct frame-by-frame Cellpose segmentation is required. The exported data
+marks propagated positions as `optical_flow` so the optimization remains visible
+and reviewable.
+
+## Biological event handling
+
+The tracker does not assume that a missing detection means a dead cell. It supports temporary disappearance and reappearance, conservative division detection, border-based likely-exit classification, and a possible-death flag when both recent intensity and area decrease support that interpretation. See `docs/BIOLOGICAL_EVENTS_AND_INTENSITY.md` for the reasoning and measurement definitions.
+
+## Population and fluorescence analysis
+
+The analysis now includes a population-level view in addition to individual trajectories. The Dashboard reports observed and active cells, new appearances, detected daughter cells, divisions, reappearances, likely exits, possible deaths, and cell proximity events.
+
+Each persistent cell receives a `Track_ID`, while the original per-frame segmentation label remains as `Cell_ID`. This distinction is important because Cellpose labels are not persistent identities.
+
+For fluorescence images, segmentation preprocessing is kept separate from measurement. The application measures the original acquisition values inside each cell mask, applies a local background correction, and records mean and integrated intensity. RGB recordings also receive per-channel measurements and within-cell Pearson channel correlations when enough pixel variation is available.
+
+See `docs/POPULATION_AND_FLUORESCENCE.md` and `docs/WORKFLOW_REFERENCE.md` for the reasoning behind these measurements and the terminology used in the exported data.
+
+
+## Physical calibration and statistics
+
+The application now preserves source-image measurements and adds physical units when the acquisition provides or the user supplies pixel size and frame timing. OME-TIFF metadata is read when available. Statistics include population trends, mean-squared displacement, speed distributions, fate summaries, trajectory plots, and fluorescence-versus-morphology views. Physical units are never guessed: if calibration is unavailable, pixel-based values remain explicit.
+
+## Author
+
+**Andy Zhu**
+
+This project was designed and developed as an independent software project, including the analysis pipeline, persistent cell tracking workflow, live visualization, biological event handling, fluorescence analysis, physical calibration, and performance architecture.
+
+## License
+
+Copyright © 2026 Andy Zhu. All rights reserved.
+
+This repository is provided for portfolio and evaluation purposes. The original source code and project documentation may not be redistributed, repackaged, or presented as another person's work without permission. Third-party dependencies remain subject to their respective licenses.
